@@ -19,6 +19,13 @@ export const nativeBinary =
   );
 export { closeNativeSession, closeAllNativeSessions };
 export class AgentRun extends NativeRun {
+  observeResponse(content, usage, stopReason) {
+    // The native CLI may filter provider chunks or make auxiliary requests.
+    // Its conversation/events, rather than raw HTTP frames, own the history.
+    this.session.usage.input += usage.input || 0;
+    this.session.usage.output += usage.output || 0;
+    this.emit({ type: "native_model_response", content, usage, stopReason });
+  }
   async openModelGateway() {
     this.native = await nativeSession(this, async (state) => {
       const config = this.config,
@@ -115,11 +122,33 @@ export class AgentRun extends NativeRun {
             state.send({ type: "permission", id: p.id, decision }),
           );
         else if (p.type === "tool_result") run.addResult(p.result);
-        else if (p.type === "tool_call")
+        else if (p.type === "tool_call") {
+          run.calls.set(p.call.id, p.call);
+          run.session.messages.push(message("assistant", [p.call], { runId: run.id }));
+          run.emit({ type: "tool_call", call: p.call });
           run.emit({ type: "tool_start", call: p.call });
+        }
         else if (p.type === "compact_done" || p.type === "native_turn_start")
           run.emit(p);
         else if (p.type === "completed") {
+          if (Array.isArray(p.session?.messages)) {
+            run.session.messages = p.session.messages.filter(m => m.role !== "system").map((m, i) => {
+              const content = m.blocks.map(b => {
+                if (b.type === "tool_use") {
+                  let input; try { input = JSON.parse(b.input); } catch { input = b.input; }
+                  return { type: "tool_use", id: b.id, name: b.name, input };
+                }
+                if (b.type === "tool_result") return { type: "tool_result", tool_use_id: b.tool_use_id, content: b.output, is_error: b.is_error };
+                return b;
+              });
+              const role = m.role === "tool" ? "user" : m.role;
+              const prior = run.session.messages[i];
+              return prior?.role === role && JSON.stringify(prior.content) === JSON.stringify(content)
+                ? prior : message(role, content, { runId: run.id });
+            });
+            const last = [...run.session.messages].reverse().find(m => m.role === "assistant");
+            if (last) run.emit({ type: "model_response", content: last.content, usage: { input: 0, output: 0 }, stopReason: "native_completed" });
+          }
           run.session.nativeState = {
             ...run.session.nativeState,
             compaction: p.session?.compaction,
