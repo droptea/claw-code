@@ -1,0 +1,88 @@
+{
+  "stage": "adapted",
+  "sourceRepository": "https://github.com/droptea/claw-code",
+  "sourceCommit": "508b4d862d42a5fa5bde8df5b2d3670f4d4ca324",
+  "description": "以 Claw Code 原生 Rust CLI 为执行内核。网页和评测只做输入输出、审批、模型网关与会话映射，原生循环和工具执行保持在 Rust 中。",
+  "differences": [
+    {
+      "title": "网页外壳与 CLI 的关系",
+      "detail": "React 聊天界面来自本工作台，不复用 2.0 执行循环。每个活动会话使用独立原生进程，连续用户轮次复用，释放后从原生 JSONL 恢复。斜杠命令交给原生解析器。"
+    },
+    {
+      "title": "原项目自身的完成度",
+      "detail": "Claw Code 本身是重写工程。工具/命令目录里的条目不等于所有子功能都已实现。保留上游真实行为和错误，不用网页适配器伪造缺失工具的成功，也不把它称为 Anthropic 泄漏原版。"
+    },
+    {
+      "title": "串并行差异",
+      "detail": "此版本沿用原生 ConversationRuntime 的工具执行顺序，并非 2.0 的 StreamingToolExecutor。网页不额外重排本轮工具。"
+    },
+    {
+      "title": "编译与接口兼容",
+      "detail": "为当前 Rust 工具链将 Duration::from_hours(1) 等价替换为 Duration::from_secs(3600)。新增网页专用 stdin 协议、原生 Prompt 审批模式入口、预算配置和工具元数据字段；普通 CLI 保留原有入口。"
+    },
+    {
+      "title": "原生进程保留策略（网页宿主补充）",
+      "detail": "同一会话的连续用户轮次复用原生进程与网关，保留内存状态。空闲 5 分钟、超过 2 个空闲会话或配置改变时释放进程，下次从原生持久化恢复；内存中的临时变量不跨进程恢复。4.0 此规则仅用于评测传输，实际网页继续使用原版 Web 服务的生命周期。"
+    },
+    {
+      "title": "运行中修改权限",
+      "detail": "网页修改原生权限时会停止当前任务；下一任务用新权限创建/恢复原生执行环境，避免把旧进程中的放行策略当作已更新。Duration 的 5 处测试构造器同样改为等价秒数以兼容当前 Rust 工具链。"
+    }
+  ],
+  "modules": [
+    {
+      "name": "原生模型循环、工具和系统提示",
+      "origin": "source",
+      "source": "rust/crates/runtime/src/conversation.rs; rust/crates/tools/; rust/crates/runtime/src/prompt.rs",
+      "files": "rust/crates/; agent/engine.mjs",
+      "difference": "Rust 原生运行；没有移植到 Node 的代理循环。保留原生权限、插件、MCP、工具错误、提示构建和压缩。",
+      "verification": "tests-web/native-smoke.mjs; native Bash integration",
+      "status": "verified"
+    },
+    {
+      "name": "浏览器协议和审批",
+      "origin": "custom",
+      "source": "原 CLI 终端输入/输出位置",
+      "files": "rust/crates/rusty-claude-cli/src/web_protocol.rs; agent/engine.mjs",
+      "difference": "新增 JSONL 输入、输出、停止和批准，交给原生 LiveCli 与 PermissionPrompter。网页标准模式使用原生 Prompt 枚举，可能比 1.0 更频繁询问。",
+      "verification": "native permission approval integration",
+      "status": "verified"
+    },
+    {
+      "name": "会话恢复和分支",
+      "origin": "adapted",
+      "source": "rust/crates/runtime/src/session.rs",
+      "files": "agent/engine.mjs; rust/crates/rusty-claude-cli/src/main.rs",
+      "difference": "原生 JSONL 是模型上下文的权威来源；网页 JSON 用作显示与审计。新分支通过初始化消息输入创建新原生会话，历史不等于重新执行。",
+      "verification": "tests-web/native-smoke.mjs",
+      "status": "verified"
+    },
+    {
+      "name": "模型网关和环境工具",
+      "origin": "custom",
+      "source": "rust/crates/api/src/providers/; rust/crates/runtime/src/mcp*.rs",
+      "files": "agent/native-host.mjs; agent/environment-mcp.mjs",
+      "difference": "服务器保管真实密钥；子进程使用临时网关令牌。评测外部工具通过原生 MCP 调用执行，不使用 2.0 调度器；MCP 名称带命名空间。",
+      "verification": "native tool result round trip; benchmark adapter validation",
+      "status": "verified"
+    },
+    {
+      "name": "Hook、技能和命令能力边界",
+      "origin": "upstream",
+      "source": "rust/crates/runtime/src/hooks.rs; rust/crates/commands/; rust/crates/plugins/",
+      "files": "rust/crates/",
+      "difference": "原生事件和命令支持以该仓库为准。没有为它补造 Claude 版 Stop Hook、专有实验开关或终端交互 UI。",
+      "verification": "original source inspection",
+      "status": "partial"
+    },
+    {
+      "name": "测试与平台边界",
+      "origin": "adapted",
+      "source": "rust/AGENTS.md",
+      "files": "tests-web/; .web-build/",
+      "difference": "网页烟测覆盖模型、工具和恢复。全 workspace 测试曾因 Rust 1.90 不支持原始集成测试中的 Duration 构造器而中断；不将烟测视为全源码测试通过。",
+      "verification": "see build and test evidence",
+      "status": "partial"
+    }
+  ]
+}

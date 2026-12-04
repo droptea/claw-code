@@ -1,0 +1,35 @@
+{
+  "name": "agent-claw-web",
+  "version": "3.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --config client.vite.config.ts",
+    "build": "vite build --config client.vite.config.ts",
+    "start": "node agent/server.mjs",
+    "test": "node --test tests-web/*.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "ajv": "^8.17.1",
+    "gray-matter": "^4.0.3",
+    "lucide-react": "1.87.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.1",
+    "prettier": "^3.10.1",
+    "typescript": "5.9.3",
+    "vite": "8.4.1"
+  }
+}

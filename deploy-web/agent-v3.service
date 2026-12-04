@@ -1,0 +1,26 @@
+[Unit]
+Description=Agent 3.0 independent web runtime
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/world/agent-claw
+ExecStart=/www/server/nodejs/v22.22.0/bin/node /home/ubuntu/world/agent-claw/agent/server.mjs
+Environment=NODE_ENV=production
+Environment=PORT=18883
+Environment=HOST=127.0.0.1
+Environment=AGENT_AUTH_DATA=/home/ubuntu/world/web-chat/.agent-data
+Environment=AGENT_WEB_PATH=/v3/
+Environment=AGENT_PUBLIC_URL=https://agent.droptea.cn/v3/
+Environment=PATH=/www/server/nodejs/v22.22.0/bin:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=3
+KillMode=control-group
+TimeoutStopSec=20
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+[Install]
+WantedBy=multi-user.target

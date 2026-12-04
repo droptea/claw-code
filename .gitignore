@@ -20,3 +20,22 @@ status-help.txt
 result
 result-*
 .DS_Store
+
+# Isolated web adaptation builds and private runtime state
+/.web-build/
+/.web-runtime/
+/.agent-data/
+/agent-public/
+/workspace/
+/node_modules
+
+# Independent web host and generated native runtime
+/.web-build/
+/.web-runtime/
+/.agent-data/
+/agent-public/
+/workspace/
+/node_modules
+
+# Local validation logs
+.*-progress.log

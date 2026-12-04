@@ -19,6 +19,7 @@ mod input;
 mod interrupt;
 mod render;
 mod setup_wizard;
+mod web_protocol;
 
 use std::collections::BTreeSet;
 use std::env;
@@ -1085,16 +1086,38 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             // prompter may invoke CliPermissionPrompter::decide(), stdin
             // must remain available for interactive approval; otherwise the
             // prompter's read_line() would hit EOF and deny every request.
-            let stdin_context = if matches!(permission_mode, PermissionMode::DangerFullAccess) {
+            let stdin_context = if matches!(permission_mode, PermissionMode::DangerFullAccess)
+                && !web_protocol::enabled()
+            {
                 read_piped_stdin()
             } else {
                 None
             };
             let effective_prompt = merge_prompt_with_stdin(&prompt, stdin_context.as_deref());
             let resolved_model = resolve_repl_model(model)?;
+            let permission_mode = if web_protocol::enabled()
+                && env::var("CLAW_WEB_PERMISSION_MODE").as_deref() == Ok("prompt")
+            {
+                PermissionMode::Prompt
+            } else {
+                permission_mode
+            };
+            let allowed_tools = if web_protocol::enabled() {
+                env::var("CLAW_WEB_ALLOWED_TOOLS")
+                    .ok()
+                    .map(|value| serde_json::from_str::<AllowedToolSet>(&value))
+                    .transpose()?
+                    .or(allowed_tools)
+            } else {
+                allowed_tools
+            };
             let mut cli = LiveCli::new(resolved_model, true, allowed_tools, permission_mode)?;
             cli.set_reasoning_effort(reasoning_effort);
-            cli.run_turn_with_output(&effective_prompt, output_format, compact)?;
+            if web_protocol::enabled() {
+                web_protocol::run(&mut cli)?;
+            } else {
+                cli.run_turn_with_output(&effective_prompt, output_format, compact)?;
+            }
         }
         CliAction::Doctor {
             output_format,
@@ -5103,6 +5126,8 @@ fn print_tools(output_format: CliOutputFormat) -> Result<(), Box<dyn std::error:
                     json!({
                         "name": spec.name,
                         "description": spec.description,
+                        "input_schema": spec.input_schema,
+                        "required_permission": spec.required_permission.as_str(),
                     })
                 })
                 .collect();
@@ -7893,8 +7918,26 @@ impl LiveCli {
         permission_mode: PermissionMode,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let system_prompt = build_system_prompt(&model)?;
-        let session_state = new_cli_session()?;
-        let session = create_managed_session_handle(&session_state.session_id)?;
+        let requested_path = if web_protocol::enabled() {
+            env::var_os("CLAW_WEB_SESSION_PATH").map(PathBuf::from)
+        } else {
+            None
+        };
+        let session_state = match requested_path.as_ref().filter(|p| p.is_file()) {
+            Some(path) => Session::load_from_path(path)?,
+            None => new_cli_session()?,
+        };
+        let session = if let Some(path) = requested_path {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            SessionHandle {
+                id: session_state.session_id.clone(),
+                path,
+            }
+        } else {
+            create_managed_session_handle(&session_state.session_id)?
+        };
         let runtime = build_runtime(
             session_state.with_persistence_path(session.path.clone()),
             &session.id,
@@ -8005,6 +8048,7 @@ impl LiveCli {
         )?
         .with_hook_abort_signal(hook_abort_signal.clone())
         .with_turn_interrupt_signal(turn_interrupt_signal.clone());
+        web_protocol::set_signal(turn_interrupt_signal.clone());
         let hook_abort_monitor =
             HookAbortMonitor::spawn(hook_abort_signal, turn_interrupt_signal.clone());
 
@@ -12354,14 +12398,22 @@ fn short_tool_id(id: &str) -> String {
 }
 
 fn build_system_prompt(model: &str) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    Ok(load_system_prompt(
+    let mut prompt = load_system_prompt(
         env::current_dir()?,
         DEFAULT_DATE,
         env::consts::OS,
         "unknown",
         model,
         model_family_identity_for(model),
-    )?)
+    )?;
+    if web_protocol::enabled() {
+        if let Ok(policy) = env::var("CLAW_DOMAIN_POLICY") {
+            if !policy.trim().is_empty() {
+                prompt.push(policy);
+            }
+        }
+    }
+    Ok(prompt)
 }
 
 struct PluginsCommandPayload {
@@ -12928,6 +12980,16 @@ fn build_runtime_with_plugin_state(
         system_prompt,
         &feature_config,
     );
+    if web_protocol::enabled() {
+        runtime = runtime.with_event_callback(Arc::new(web_protocol::event));
+        if let Some(limit) = env::var("CLAW_WEB_MAX_ITERATIONS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|limit| *limit > 0)
+        {
+            runtime = runtime.with_max_iterations(limit);
+        }
+    }
     if emit_output {
         runtime = runtime.with_hook_progress_reporter(Box::new(CliHookProgressReporter));
     }
@@ -12991,6 +13053,9 @@ impl runtime::PermissionPrompter for CliPermissionPrompter {
         &mut self,
         request: &runtime::PermissionRequest,
     ) -> runtime::PermissionPromptDecision {
+        if web_protocol::enabled() {
+            return web_protocol::decide(request);
+        }
         // Take stdin back from the Esc listener (restoring canonical
         // mode) for the duration of this line-based prompt.
         let _stdin_lease = self
@@ -13326,7 +13391,15 @@ impl ApiClient for AnthropicRuntimeClient {
         let enable_local_tools = self.enable_tools && model_supports_local_tools(&self.model);
         let message_request = MessageRequest {
             model: self.model.clone(),
-            max_tokens: max_tokens_for_model(&self.model),
+            max_tokens: if web_protocol::enabled() {
+                env::var("CLAW_WEB_MAX_TOKENS")
+                    .ok()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .filter(|v| *v > 0)
+                    .unwrap_or_else(|| max_tokens_for_model(&self.model))
+            } else {
+                max_tokens_for_model(&self.model)
+            },
             messages: convert_messages(&request.messages),
             system: (!request.system_prompt.is_empty()).then(|| request.system_prompt.join("\n\n")),
             tools: enable_local_tools
@@ -13485,6 +13558,7 @@ impl AnthropicRuntimeClient {
                                     .and_then(|()| out.flush())
                                     .map_err(|error| RuntimeError::new(error.to_string()))?;
                             }
+                            web_protocol::emit(json!({"type":"text_delta","text":text}));
                             events.push(AssistantEvent::TextDelta(text));
                         }
                     }
