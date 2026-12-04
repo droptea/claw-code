@@ -80,8 +80,8 @@
       "origin": "adapted",
       "source": "rust/AGENTS.md",
       "files": "tests-web/; .web-build/",
-      "difference": "网页烟测覆盖模型、工具和恢复。全 workspace 测试曾因 Rust 1.90 不支持原始集成测试中的 Duration 构造器而中断；不将烟测视为全源码测试通过。",
-      "verification": "see build and test evidence",
+      "difference": "当前 Rust 1.90 下将 5 处测试 Duration 构造器替换为等价秒数后，全 workspace 42 个测试套件共 1833 项通过、1 项 ignored；网页原生工具、权限和恢复集成通过。cargo fmt 全量检查通过。严格 Clippy -D warnings 仍被上游既有的 duration_suboptimal_units 未知 lint 与 const_is_empty 测试断言阻止，未修改或屏蔽它们。跨平台桌面与私有平台能力不据此宣称完成。",
+      "verification": ".web-build/test.log; .web-build/fmt.log; .web-build/clippy.log; tests-web/",
       "status": "partial"
     }
   ]
