@@ -256,6 +256,14 @@ export async function modelGateway(run) {
           throw new Error("Native model request exceeds transport limit");
       }
       const body = JSON.parse(raw);
+      // Model configuration only; the native engine retains ownership of history,
+      // tools, streaming and output budgets. Extensions can explicitly set thinking.
+      const protectedFields = new Set([
+        "model", "messages", "system", "tools", "tool_choice", "stream",
+        "max_tokens", "max_completion_tokens",
+      ]);
+      for (const [key, value] of Object.entries(run.config.extraBody || {}))
+        if (!protectedFields.has(key) && key !== "__proto__") body[key] = value;
       run.observeRequest(body);
       const requestId = run.currentRequestId;
       const suffix =

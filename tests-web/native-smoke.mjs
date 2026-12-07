@@ -53,6 +53,9 @@ try {
     baseURL: `http://127.0.0.1:${server.address().port}/v1`,
     workspace: path.join(root, "work"),
     permissionMode: "auto",
+    contextTokens: 262144,
+    maxTokens: 32768,
+    extraBody: { enable_thinking: false, model: "must-not-replace-native-model", max_tokens: 1 },
   };
   const run = new AgentRun(session, config, { save: async () => {} });
   run.subscribe((e) => {
@@ -61,6 +64,10 @@ try {
   const result = await run.execute("first-message");
   assert.equal(result, "completed");
   assert.ok(requests.length > 0);
+  assert(requests.every((r) => r.enable_thinking === false));
+  assert(requests.every((r) => r.model === "test-model"));
+  assert.equal(requests[0].max_tokens, 32768);
+  assert(requests.every((r) => r.stream === true));
   assert.ok(
     session.messages.some(
       (m) =>
