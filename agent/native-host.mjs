@@ -115,12 +115,12 @@ export class NativeRun {
       url: new URL(this.config.baseURL).origin,
     });
   }
-  observeResponse(content, usage, stopReason) {
+  observeResponse(content, usage, stopReason, requestId = this.currentRequestId) {
     if (!content.length) return;
     this.session.messages.push(
       message("assistant", content, {
         runId: this.id,
-        requestId: this.currentRequestId,
+        requestId,
         usage,
         stopReason,
       }),
@@ -132,7 +132,7 @@ export class NativeRun {
       }
     this.session.usage.input += usage.input || 0;
     this.session.usage.output += usage.output || 0;
-    this.emit({ type: "model_response", content, usage, stopReason });
+    this.emit({ type: "model_response", content, usage, stopReason, requestId });
   }
   async execute(text, { compactOnly = false } = {}) {
     let reason = "completed";
@@ -257,6 +257,7 @@ export async function modelGateway(run) {
       }
       const body = JSON.parse(raw);
       run.observeRequest(body);
+      const requestId = run.currentRequestId;
       const suffix =
         run.config.provider === "anthropic" ? "/messages" : "/chat/completions";
       let url = run.config.baseURL.replace(/\/+$/, "");
@@ -294,6 +295,7 @@ export async function modelGateway(run) {
       const observer = new ResponseObserver(
         run,
         response.headers.get("content-type")?.includes("text/event-stream"),
+        requestId,
       );
       await pipeline(Readable.fromWeb(response.body), observer, res);
     } catch (error) {
@@ -325,126 +327,138 @@ export async function modelGateway(run) {
   };
 }
 
+// Observation must never change the bytes or lifetime of the model response.
 class ResponseObserver extends Transform {
-  constructor(run, sse) {
+  constructor(run, sse, requestId = run.currentRequestId) {
     super();
     this.run = run;
     this.sse = sse;
+    this.requestId = requestId;
     this.decoder = new TextDecoder();
-    this.buffer = "";
+    this.buffer = '';
     this.blocks = new Map();
     this.calls = new Map();
-    this.text = "";
+    this.text = '';
     this.usage = { input: 0, output: 0 };
     this.stopReason = null;
+    this.finalized = false;
+    this.disabled = false;
+  }
+  emitObservation(event) {
+    try { this.run.emit({ ...event, requestId: this.requestId }); } catch {}
+  }
+  diagnostic(stage, error) {
+    this.emitObservation({ type: 'model_observation_error', stage, message: String(error?.message || error) });
   }
   accept(e) {
-    if (e.type === "message" && Array.isArray(e.content)) {
-      e.content.forEach((b, i) => {
-        this.blocks.set(i, { ...b, _json: "" });
-        if (b.type === "text")
-          this.run.emit({ type: "text_delta", text: b.text });
-      });
-      this.usage = {
-        input: e.usage?.input_tokens || 0,
-        output: e.usage?.output_tokens || 0,
-      };
+    if (e.type === 'message' && Array.isArray(e.content)) {
+      e.content.forEach((b, i) => this.blocks.set(i, { ...b, _json: '' }));
+      this.usage = { input: e.usage?.input_tokens || 0, output: e.usage?.output_tokens || 0 };
       this.stopReason = e.stop_reason;
     }
-    if (e.type === "content_block_start")
-      this.blocks.set(e.index, { ...e.content_block, _json: "" });
-    if (e.type === "content_block_delta") {
+    if (e.type === 'content_block_start') this.blocks.set(e.index, { ...e.content_block, _json: '' });
+    if (e.type === 'content_block_delta') {
       const b = this.blocks.get(e.index);
-      if (!b) return;
-      if (e.delta.type === "text_delta") {
-        b.text = (b.text || "") + e.delta.text;
-        this.run.emit({ type: "text_delta", text: e.delta.text });
-      }
-      if (e.delta.type === "input_json_delta") b._json += e.delta.partial_json;
-      if (e.delta.type === "thinking_delta") {
-        b.thinking = (b.thinking || "") + e.delta.thinking;
-        this.run.emit({ type: "thinking_delta", text: e.delta.thinking });
-      }
-    }
-    if (e.type === "message_start")
-      this.usage.input = e.message?.usage?.input_tokens || 0;
-    if (e.type === "message_delta") {
-      this.stopReason = e.delta?.stop_reason;
-      this.usage.output = e.usage?.output_tokens || 0;
-    }
-    if (e.usage) {
-      this.usage = {
-        input: e.usage.prompt_tokens ?? this.usage.input,
-        output: e.usage.completion_tokens ?? this.usage.output,
-      };
-    }
-    const c = e.choices?.[0];
-    if (!c) return;
-    if (c.finish_reason) this.stopReason = c.finish_reason;
-    const d = c.delta || c.message || {};
-    if (d.content) {
-      this.text += d.content;
-      this.run.emit({ type: "text_delta", text: d.content });
-    }
-    if (d.reasoning_content)
-      this.run.emit({ type: "thinking_delta", text: d.reasoning_content });
-    for (const [position, t] of (d.tool_calls || []).entries()) {
-      const index = t.index ?? position;
-      let call = this.calls.get(index);
-      if (!call) {
-        call = { id: "", name: "", json: "" };
-        this.calls.set(index, call);
-      }
-      if (t.id) call.id = t.id;
-      if (t.function?.name) call.name += t.function.name;
-      if (t.function?.arguments) call.json += t.function.arguments;
-    }
-  }
-  _transform(chunk, encoding, done) {
-    try {
-      this.buffer += this.decoder.decode(chunk, { stream: true });
-      if (this.sse) {
-        let m;
-        while ((m = /\r?\n\r?\n/.exec(this.buffer))) {
-          const frame = this.buffer.slice(0, m.index);
-          this.buffer = this.buffer.slice(m.index + m[0].length);
-          const data = frame
-            .split(/\r?\n/)
-            .filter((l) => l.startsWith("data:"))
-            .map((l) => l.slice(5).trimStart())
-            .join("\n");
-          if (data && data !== "[DONE]") this.accept(JSON.parse(data));
+      if (b) {
+        if (e.delta.type === 'text_delta') {
+          b.text = (b.text || '') + e.delta.text;
+          this.emitObservation({ type: 'text_delta', text: e.delta.text });
+        }
+        if (e.delta.type === 'input_json_delta') b._json += e.delta.partial_json;
+        if (e.delta.type === 'thinking_delta') {
+          b.thinking = (b.thinking || '') + e.delta.thinking;
+          this.emitObservation({ type: 'thinking_delta', text: e.delta.thinking });
         }
       }
-      this.push(chunk);
-      done();
-    } catch (e) {
-      done(e);
     }
+    if (e.type === 'message_start') this.usage.input = e.message?.usage?.input_tokens || 0;
+    if (e.type === 'message_delta') {
+      this.stopReason = e.delta?.stop_reason || this.stopReason;
+      this.usage.output = e.usage?.output_tokens ?? this.usage.output;
+    }
+    if (e.usage) {
+      this.usage.input = e.usage.prompt_tokens ?? this.usage.input;
+      this.usage.output = e.usage.completion_tokens ?? this.usage.output;
+    }
+    const c = e.choices?.[0];
+    if (c) {
+      if (c.finish_reason) this.stopReason = c.finish_reason;
+      const d = c.delta || c.message || {};
+      if (d.content) {
+        this.text += d.content;
+        this.emitObservation({ type: 'text_delta', text: d.content });
+      }
+      if (d.reasoning_content) this.emitObservation({ type: 'thinking_delta', text: d.reasoning_content });
+      for (const [position, t] of (d.tool_calls || []).entries()) {
+        const index = t.index ?? position;
+        let call = this.calls.get(index);
+        if (!call) this.calls.set(index, call = { id: '', name: '', json: '' });
+        if (t.id) call.id = t.id;
+        if (t.function?.name) call.name += t.function.name;
+        if (t.function?.arguments) call.json += t.function.arguments;
+      }
+    }
+    if (e.type === 'message_stop') this.finishObservation('message_stop');
+  }
+  frame(frame) {
+    const data = frame.split(/\r?\n/).filter(l => l.startsWith('data:')).map(l => l.slice(5).trimStart()).join('\n');
+    if (!data) return;
+    if (data === '[DONE]') return this.finishObservation('done');
+    try { this.accept(JSON.parse(data)); } catch (error) { this.diagnostic('frame', error); }
+  }
+  parseInput(json) {
+    try { return { input: JSON.parse(json || '{}') }; }
+    catch (error) {
+      this.diagnostic('tool_arguments', error);
+      return { input: {}, inputError: { rawArguments: json, message: String(error.message) } };
+    }
+  }
+  finishObservation(terminal) {
+    if (this.finalized) return;
+    this.finalized = true;
+    try {
+      const content = this.blocks.size ? [...this.blocks.values()].map(b => {
+        const { _json, ...block } = b;
+        return block.type === 'tool_use' && _json ? { ...block, ...this.parseInput(_json) } : block;
+      }) : [
+        ...(this.text ? [{ type: 'text', text: this.text }] : []),
+        ...[...this.calls.values()].map(c => ({ type: 'tool_use', id: c.id, name: c.name, ...this.parseInput(c.json) })),
+      ];
+      this.run.observeResponse(content, this.usage, this.stopReason, this.requestId);
+      this.emitObservation({ type: 'model_transport_end', terminal, stopReason: this.stopReason });
+    } catch (error) { this.diagnostic('response_callback', error); }
+  }
+  _transform(chunk, encoding, done) {
+    this.push(chunk);
+    try {
+      if (!this.disabled && !this.finalized) {
+        this.buffer += this.decoder.decode(chunk, { stream: true });
+        if (this.sse) {
+          let m;
+          while ((m = /\r?\n\r?\n/.exec(this.buffer))) {
+            const frame = this.buffer.slice(0, m.index);
+            this.buffer = this.buffer.slice(m.index + m[0].length);
+            this.frame(frame);
+          }
+        }
+        if (this.buffer.length > 8 * 1024 * 1024) {
+          this.disabled = true;
+          this.buffer = '';
+          this.diagnostic('buffer', new Error('Response observation buffer limit reached; forwarding continues'));
+        }
+      }
+    } catch (error) { this.diagnostic('observer', error); }
+    done();
   }
   _flush(done) {
     try {
-      if (!this.sse) this.accept(JSON.parse(this.buffer));
-      const content = this.blocks.size
-        ? [...this.blocks.values()].map((b) => {
-            const { _json, ...block } = b;
-            if (block.type === "tool_use" && _json)
-              block.input = JSON.parse(_json);
-            return block;
-          })
-        : [
-            ...(this.text ? [{ type: "text", text: this.text }] : []),
-            ...[...this.calls.values()].map((c) => ({
-              type: "tool_use",
-              id: c.id,
-              name: c.name,
-              input: JSON.parse(c.json || "{}"),
-            })),
-          ];
-      this.run.observeResponse(content, this.usage, this.stopReason);
-      done();
-    } catch (e) {
-      done(e);
-    }
+      if (!this.disabled && !this.finalized) {
+        this.buffer += this.decoder.decode();
+        if (this.sse) { if (this.buffer.trim()) this.frame(this.buffer); }
+        else this.accept(JSON.parse(this.buffer));
+        this.finishObservation('http_eof');
+      }
+    } catch (error) { this.diagnostic('eof', error); }
+    done();
   }
 }

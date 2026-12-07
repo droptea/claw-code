@@ -19,12 +19,12 @@ export const nativeBinary =
   );
 export { closeNativeSession, closeAllNativeSessions };
 export class AgentRun extends NativeRun {
-  observeResponse(content, usage, stopReason) {
+  observeResponse(content, usage, stopReason, requestId) {
     // The native CLI may filter provider chunks or make auxiliary requests.
     // Its conversation/events, rather than raw HTTP frames, own the history.
     this.session.usage.input += usage.input || 0;
     this.session.usage.output += usage.output || 0;
-    this.emit({ type: "native_model_response", content, usage, stopReason });
+    this.emit({ type: "native_model_response", content, usage, stopReason, requestId });
   }
   async openModelGateway() {
     this.native = await nativeSession(this, async (state) => {
